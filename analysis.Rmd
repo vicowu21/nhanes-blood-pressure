@@ -1,0 +1,528 @@
+---
+title: "Who has high blood pressure? A survey-weighted analysis of US adults (NHANES 2009-2012)"
+author: "Victoria Owusua Amoako"
+date: "`r format(Sys.Date(), '%B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    theme: flatly
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 8, fig.height = 5, dpi = 150,
+                      fig.path = "figures/")
+```
+
+# 1. Question
+
+Which demographic, socioeconomic and lifestyle factors are associated with high measured blood pressure in US adults, once the NHANES sampling design is taken into account?
+
+NHANES (National Health and Nutrition Examination Survey) does not sample people at random. It picks counties, then neighbourhoods, then households, and it deliberately oversamples some groups (older adults, low-income households, Black and Hispanic Americans). If you analyse it like a simple random sample, prevalence estimates are biased and standard errors are too small. A big part of this project is doing the analysis the way the survey was designed to be analysed.
+
+# 2. Packages and data
+
+```{r packages}
+library(NHANES)    # NHANES 2009-2010 and 2011-2012, with survey design variables
+library(survey)    # design-based analysis of complex surveys
+library(mitools)   # combining results across multiply imputed datasets
+library(mice)      # multiple imputation
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# Colours and a quiet plot theme used for every figure
+col_main  <- "#2a78d6"
+col_other <- c("Survey-weighted (complete cases)" = "#2a78d6",
+               "Survey-weighted (multiple imputation)" = "#eb6834",
+               "Unweighted (ignores design)" = "#1baf7a")
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = "#e6e5e1"),
+          plot.title = element_text(face = "bold", colour = "#0b0b0b"),
+          plot.subtitle = element_text(colour = "#52514e"),
+          axis.text = element_text(colour = "#52514e"),
+          legend.position = "top")
+)
+```
+
+`NHANESraw` holds `r format(nrow(NHANESraw), big.mark = ",")` participants from the 2009-2010 and 2011-2012 cycles. It keeps the original survey design variables, which the more commonly used `NHANES` data frame drops:
+
+- `WTMEC2YR`: the examination weight (blood pressure is measured in the mobile examination centre, so this is the right weight)
+- `SDMVSTRA`: sampling stratum
+- `SDMVPSU`: primary sampling unit (cluster) within each stratum
+
+# 3. Cleaning and defining the outcome
+
+```{r clean}
+d <- NHANESraw %>%
+  mutate(
+    # NHANES codes an unmeasurable diastolic pressure as 0, so treat it as missing
+    BPDiaAve = ifelse(BPDiaAve == 0, NA, BPDiaAve),
+
+    # Outcome: average of up to three readings at or above 140/90 mmHg
+    high_bp = as.integer(BPSysAve >= 140 | BPDiaAve >= 90),
+
+    age_grp = cut(Age, c(19, 39, 59, Inf), labels = c("20-39", "40-59", "60+")),
+    sex     = factor(Gender, levels = c("female", "male"), labels = c("Female", "Male")),
+    race    = relevel(Race1, ref = "White"),
+    bmi_cat = case_when(BMI < 25 ~ "<25", BMI < 30 ~ "25-29.9", BMI >= 30 ~ "30+"),
+    bmi_cat = factor(bmi_cat, levels = c("<25", "25-29.9", "30+")),
+    # Poverty = family income / federal poverty line (capped at 5 in NHANES)
+    income  = cut(Poverty, c(-Inf, 1, 2, 4, Inf), right = FALSE,
+                  labels = c("<1", "1-<2", "2-<4", "4+")),
+    educ    = Education,
+    smoke   = case_when(Smoke100 == "No" ~ "Never",
+                        SmokeNow == "No"  ~ "Former",
+                        SmokeNow == "Yes" ~ "Current"),
+    smoke   = factor(smoke, levels = c("Never", "Former", "Current")),
+    active  = PhysActive,
+    diabetes = Diabetes,
+
+    # Two 2-year cycles are combined, so each 2-year weight is divided by 2
+    wt = WTMEC2YR / 2,
+
+    # Analysis population: non-pregnant adults aged 20+ who had blood pressure measured
+    in_sample = Age >= 20 &
+      (is.na(PregnantNow) | PregnantNow != "Yes") &
+      !is.na(BPSysAve) & !is.na(BPDiaAve) &
+      WTMEC2YR > 0,
+    in_sample = coalesce(in_sample, FALSE)
+  )
+
+adults <- dplyr::filter(d, in_sample)
+```
+
+The analysis sample has `r format(nrow(adults), big.mark = ",")` adults. I define high blood pressure from the measured readings only (average systolic at least 140 or average diastolic at least 90). This dataset does not include whether someone takes blood pressure medication, so a person whose pressure is controlled by treatment counts as "not high". This is a measured-BP outcome, not a hypertension diagnosis, and Section 9 comes back to what that means.
+
+## Missing data
+
+```{r missing}
+model_vars <- c("high_bp", "age_grp", "sex", "race", "bmi_cat", "income",
+                "educ", "smoke", "active", "diabetes")
+
+adults %>%
+  summarise(across(all_of(model_vars), ~ sum(is.na(.x)))) %>%
+  pivot_longer(everything(), names_to = "variable", values_to = "n_missing") %>%
+  mutate(pct_missing = round(100 * n_missing / nrow(adults), 1)) %>%
+  arrange(desc(n_missing)) %>%
+  knitr::kable()
+```
+
+Income is the only variable with a meaningful amount missing (about `r round(100 * mean(is.na(adults$income)), 0)`%). The main model uses complete cases. Section 8 repeats it with multiple imputation to check whether dropping those people changes the conclusions.
+
+# 4. The survey design
+
+The design object is built on the full dataset and the analysis population is selected with `subset()`. Filtering the data before building the design would throw away information about strata and clusters and give the wrong standard errors. This is called a domain (subpopulation) analysis.
+
+```{r design}
+des_full <- svydesign(ids = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~wt,
+                      nest = TRUE, data = d)
+des <- subset(des_full, in_sample)
+
+# Complete-case design for the regression model
+des_cc <- subset(des_full, in_sample & complete.cases(
+  high_bp, age_grp, sex, race, bmi_cat, income, educ, smoke, active, diabetes))
+```
+
+# 5. How common is high blood pressure?
+
+```{r prevalence}
+prev_w  <- svymean(~high_bp, des)
+prev_uw <- mean(adults$high_bp)
+
+prev_table <- tibble(
+  Estimate = c("Unweighted sample proportion", "Survey-weighted prevalence"),
+  `Prevalence (%)` = round(100 * c(prev_uw, coef(prev_w)), 1),
+  `95% CI` = c("not valid for the population",
+               paste0(round(100 * confint(prev_w)[1], 1), " to ",
+                      round(100 * confint(prev_w)[2], 1)))
+)
+knitr::kable(prev_table)
+```
+
+The raw sample proportion is `r round(100 * prev_uw, 1)`%, but the population estimate is `r round(100 * coef(prev_w), 1)`%. The gap exists because NHANES oversamples groups that are more likely to have high blood pressure, especially older adults and Black adults. The weights correct for that.
+
+## Prevalence by subgroup
+
+```{r subgroup-prev, fig.height = 7}
+subgroup_prev <- function(var, label) {
+  f <- as.formula(paste0("~", var))
+  out <- svyby(~high_bp, f, des, svymean, na.rm = TRUE, vartype = "ci")
+  tibble(group = label,
+         level = as.character(out[[var]]),
+         prev = out$high_bp, lo = out$ci_l, hi = out$ci_u)
+}
+
+sub_prev <- bind_rows(
+  subgroup_prev("age_grp", "Age"),
+  subgroup_prev("sex", "Sex"),
+  subgroup_prev("race", "Race/ethnicity"),
+  subgroup_prev("bmi_cat", "BMI"),
+  subgroup_prev("income", "Income-to-poverty ratio"),
+  subgroup_prev("smoke", "Smoking"),
+  subgroup_prev("diabetes", "Diabetes")
+) %>%
+  mutate(group = factor(group, levels = unique(group)),
+         level = factor(level, levels = rev(unique(level))))
+
+ggplot(sub_prev, aes(x = 100 * prev, y = level)) +
+  geom_errorbarh(aes(xmin = 100 * lo, xmax = 100 * hi), height = 0, colour = col_main, linewidth = 0.8) +
+  geom_point(size = 2.6, colour = col_main) +
+  geom_vline(xintercept = 100 * coef(prev_w), linetype = "dashed", colour = "#9a9893") +
+  facet_grid(group ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  labs(title = "Prevalence of high measured blood pressure by subgroup",
+       subtitle = "Survey-weighted estimates with 95% CIs; dashed line = overall prevalence",
+       x = "Prevalence (%)", y = NULL) +
+  theme(strip.placement = "outside", strip.text.y.left = element_text(angle = 0, hjust = 0))
+```
+
+Age stands out. Prevalence rises from about `r round(100 * sub_prev$prev[sub_prev$level == "20-39"])`% in adults under 40 to about `r round(100 * sub_prev$prev[sub_prev$level == "60+"])`% in those 60 and over. Black adults (`r round(100 * sub_prev$prev[sub_prev$level == "Black"])`%) and people with obesity (`r round(100 * sub_prev$prev[sub_prev$level == "30+"])`%) also sit above the overall line, and so do people with diabetes (`r round(100 * sub_prev$prev[sub_prev$level == "Yes" & sub_prev$group == "Diabetes"])`%) and former smokers. These are crude comparisons. People with diabetes and former smokers are older on average, so part of their higher prevalence may just be age. A regression model separates these effects.
+
+# 6. Model 1: survey-weighted logistic regression
+
+```{r model}
+fit1 <- svyglm(high_bp ~ age_grp + sex + race + bmi_cat + income + educ +
+                 smoke + active + diabetes,
+               design = des_cc, family = quasibinomial())
+
+or_table <- function(model, method) {
+  ci <- confint(model)
+  tibble(term = names(coef(model)),
+         OR = exp(coef(model)), lo = exp(ci[, 1]), hi = exp(ci[, 2]),
+         method = method) %>%
+    dplyr::filter(term != "(Intercept)")
+}
+
+or1 <- or_table(fit1, "Model 1")
+
+or1 %>%
+  mutate(p = summary(fit1)$coefficients[-1, 4],
+         across(c(OR, lo, hi), ~ round(.x, 2)),
+         p = format.pval(p, digits = 2, eps = 0.001)) %>%
+  transmute(Term = term, `Odds ratio` = OR, `95% CI` = paste(lo, "to", hi), p) %>%
+  knitr::kable()
+```
+
+I use `quasibinomial()` rather than `binomial()` because the survey weights are not whole numbers, and `binomial()` would print warnings about that. The coefficient estimates are the same either way.
+
+The model uses `r format(nrow(des_cc$variables), big.mark = ",")` complete cases. Holding the other variables constant:
+
+- Adults aged 60 and over have about `r round(or1$OR[or1$term == "age_grp60+"], 1)` times the odds of high blood pressure compared with adults aged 20-39. Age is by far the strongest factor.
+- Men have `r round(or1$OR[or1$term == "sexMale"], 2)` times the odds of women.
+- Black adults have `r round(or1$OR[or1$term == "raceBlack"], 1)` times the odds of White adults (the comparison group). The other groups do not differ clearly from White adults.
+- Obesity (BMI 30+) is associated with higher odds (OR `r round(or1$OR[or1$term == "bmi_cat30+"], 2)`), and the highest income group has lower odds than people below the poverty line (OR `r round(or1$OR[or1$term == "income4+"], 2)`).
+- Diabetes and former smoking, which looked important in the crude comparisons, show no clear association once age is in the model. Diabetes may also be affected by treatment, since people with diabetes are more likely to take blood pressure medication (see Section 10).
+
+## Which variables matter as a group?
+
+Each categorical variable has several coefficients. A design-based Wald test (`regTermTest`) checks whether a variable contributes to the model as a whole.
+
+```{r wald}
+wald_table <- function(model, terms) {
+  bind_rows(lapply(terms, function(t) {
+    tt <- regTermTest(model, as.formula(paste0("~", t)))
+    tibble(Variable = t, `F` = round(as.numeric(tt$Ftest), 2), df = tt$df,
+           `p-value` = format.pval(as.numeric(tt$p), digits = 2, eps = 0.001))
+  }))
+}
+knitr::kable(wald_table(fit1, c("age_grp", "sex", "race", "bmi_cat", "income",
+                                "educ", "smoke", "active", "diabetes")))
+```
+
+# 7. Checking Model 1
+
+## Goodness of fit (Archer-Lemeshow test)
+
+The usual Hosmer-Lemeshow test assumes independent observations, so it is not valid for survey data. Archer and Lemeshow (2006) adapted it: group people into deciles of predicted risk, compute the residual (observed minus predicted) for each person, and test with the survey design whether the mean residual differs across deciles. A small p-value means the model's predictions are off for some risk groups.
+
+I write this as a function because I use it again for Model 2.
+
+```{r archer-lemeshow}
+# Weighted quantiles (so deciles describe the population, not the sample)
+wq <- function(x, w, probs) {
+  o <- order(x); x <- x[o]; w <- w[o]
+  cw <- cumsum(w) / sum(w)
+  sapply(probs, function(p) x[which(cw >= p)[1]])
+}
+
+# Adds predicted risk, residual and risk decile to the full data,
+# and returns a domain design restricted to the people in the model
+add_fit_info <- function(model) {
+  cc <- model$survey.design$variables
+  cc$p_hat <- as.numeric(fitted(model))
+  cc$resid <- cc$high_bp - cc$p_hat
+  breaks <- unique(c(-Inf, wq(cc$p_hat, cc$wt, seq(0.1, 0.9, 0.1)), Inf))
+  cc$decile <- cut(cc$p_hat, breaks, labels = FALSE)
+  dd <- d %>% left_join(dplyr::select(cc, ID, SurveyYr, p_hat, resid, decile),
+                        by = c("ID", "SurveyYr"))
+  subset(svydesign(ids = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~wt,
+                   nest = TRUE, data = dd), !is.na(decile))
+}
+
+archer_lemeshow <- function(des_fit) {
+  regTermTest(svyglm(resid ~ factor(decile), design = des_fit), ~factor(decile))
+}
+
+des_fit1 <- add_fit_info(fit1)
+al1 <- archer_lemeshow(des_fit1)
+al1
+```
+
+The test gives p = `r format.pval(as.numeric(al1$p), digits = 2)`, so Model 1 does not fit well. The calibration plot shows where.
+
+```{r calibration-fun}
+calibration_data <- function(des_fit, label) {
+  est <- svyby(~high_bp + p_hat, ~decile, des_fit, svymean)
+  ci  <- confint(svyby(~high_bp, ~decile, des_fit, svymean))
+  tibble(model = label, decile = est$decile, predicted = est$p_hat,
+         observed = est$high_bp, lo = ci[, 1], hi = ci[, 2])
+}
+
+plot_calibration <- function(cal) {
+  ggplot(cal, aes(predicted * 100, observed * 100)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "#9a9893") +
+    geom_errorbar(aes(ymin = lo * 100, ymax = hi * 100), width = 0, colour = col_main) +
+    geom_point(size = 2.6, colour = col_main) +
+    facet_wrap(~model) +
+    coord_equal() +
+    labs(title = "Calibration: predicted vs observed risk by decile",
+         subtitle = "Survey-weighted, 95% CIs; points on the dashed line mean good calibration",
+         x = "Mean predicted risk (%)", y = "Observed prevalence (%)")
+}
+```
+
+```{r calibration-1, fig.height = 4.5, fig.width = 5.5}
+cal1 <- calibration_data(des_fit1, "Model 1")
+plot_calibration(cal1)
+```
+
+The lower deciles sit close to the line, but the upper half does not: one decile is clearly underpredicted and the top decile is overpredicted. The likely reason is the age groups. Model 1 gives a 61-year-old and an 80-year-old the same age effect, even though risk keeps rising through that range. There is also a biological reason to expect the age pattern to differ by sex: blood pressure in women tends to rise faster after menopause. Model 1 cannot capture either of these.
+
+# 8. Model 2: a flexible age effect that differs by sex
+
+Model 2 replaces the three age groups with a natural cubic spline of age (4 degrees of freedom) and lets the spline differ between men and women. A spline is a smooth curve built from pieces, so the model can learn the shape of the age effect from the data instead of assuming it.
+
+```{r model2}
+library(splines)
+
+# Natural cubic spline with 4 df: 3 interior knots at the age quartiles.
+# Fixing the knots in a function means predictions at new ages use the same curve.
+age_knots  <- quantile(des_cc$variables$Age, c(0.25, 0.50, 0.75))
+age_spline <- function(x) ns(x, knots = age_knots, Boundary.knots = c(20, 80))
+
+fit2 <- svyglm(high_bp ~ age_spline(Age) * sex + race + bmi_cat + income + educ +
+                 smoke + active + diabetes,
+               design = des_cc, family = quasibinomial())
+
+int_test <- regTermTest(fit2, ~age_spline(Age):sex)
+int_test
+
+des_fit2 <- add_fit_info(fit2)
+al2 <- archer_lemeshow(des_fit2)
+al2
+```
+
+One constraint matters in survey data. The design degrees of freedom are the number of clusters minus the number of strata, here `r degf(des_cc)`. Every model parameter uses one of these, so a survey model cannot be made very large. Model 2 has `r length(coef(fit2))` parameters, which leaves `r fit2$df.residual` residual degrees of freedom for the Wald tests. That is enough, but it is a reason to keep the rest of the model simple.
+
+The age-by-sex interaction is significant (p = `r format.pval(as.numeric(int_test$p), digits = 2)`), so the age curve really is different for men and women. The Archer-Lemeshow test now gives p = `r format.pval(as.numeric(al2$p), digits = 2)`, so there is no longer evidence of poor fit.
+
+```{r calibration-both, fig.height = 4.5}
+plot_calibration(bind_rows(cal1, calibration_data(des_fit2, "Model 2")))
+```
+
+## How risk changes with age for men and women
+
+Spline coefficients cannot be read directly, so the clearest way to show the age effect is a plot of predicted risk. For each age from 20 to 80, I set every person in the sample to that age and sex, keep their other characteristics as they are, and take the weighted average of the predicted risk. This is called standardisation (or average predicted risk), and it answers the question "what would the prevalence be if everyone were this age and sex?"
+
+```{r age-curve, fig.height = 4.5}
+cc_data <- des_cc$variables
+grid <- expand.grid(Age = 20:80, sex = c("Female", "Male"), stringsAsFactors = FALSE)
+
+grid$risk <- mapply(function(a, s) {
+  nd <- cc_data
+  nd$Age <- a
+  nd$sex <- factor(s, levels = levels(cc_data$sex))
+  weighted.mean(as.numeric(predict(fit2, newdata = nd, type = "response")), nd$wt)
+}, grid$Age, grid$sex)
+
+sex_cols <- c(Female = "#2a78d6", Male = "#eb6834")
+label_pts <- grid %>% dplyr::filter(Age == 80)
+
+ggplot(grid, aes(Age, risk * 100, colour = sex)) +
+  geom_line(linewidth = 1) +
+  geom_text(data = label_pts, aes(label = sex), hjust = -0.15, show.legend = FALSE) +
+  scale_colour_manual(values = sex_cols, name = NULL) +
+  scale_x_continuous(limits = c(20, 86), breaks = seq(20, 80, 10)) +
+  labs(title = "Standardised risk of high blood pressure by age and sex (Model 2)",
+       subtitle = "Other characteristics held at their observed values",
+       x = "Age (years)", y = "Predicted risk (%)")
+
+at_age <- function(a, s) round(100 * grid$risk[grid$Age == a & grid$sex == s])
+# First age at which women's predicted risk is at least men's
+wide <- tidyr::pivot_wider(grid, names_from = sex, values_from = risk)
+cross_age <- wide$Age[which(wide$Female >= wide$Male)[1]]
+```
+
+At age 40, predicted risk is about `r at_age(40, "Male")`% for men and `r at_age(40, "Female")`% for women. By age 80 it is about `r at_age(80, "Male")`% for men and `r at_age(80, "Female")`% for women. `r if (at_age(80, "Female") > at_age(80, "Male")) paste0("Women start lower, but their risk rises faster after about 50 and overtakes men's at around age ", cross_age, ". This fits the post-menopausal rise in blood pressure.") else "The gap between men and women narrows with age, which fits the post-menopausal rise in blood pressure."`
+
+## Discrimination (weighted AUC)
+
+The AUC (area under the ROC curve) is the probability that a randomly chosen person with high blood pressure has a higher predicted risk than a randomly chosen person without it. Here each person counts in proportion to their survey weight.
+
+```{r auc}
+weighted_auc <- function(y, p, w) {
+  tab <- tibble(p, pos = y == 1, w) %>%
+    group_by(p) %>%
+    summarise(w_pos = sum(w[pos]), w_neg = sum(w[!pos]), .groups = "drop") %>%
+    arrange(p) %>%
+    mutate(neg_below = cumsum(w_neg) - w_neg)   # negative weight strictly below p
+  sum(tab$w_pos * (tab$neg_below + 0.5 * tab$w_neg)) / (sum(tab$w_pos) * sum(tab$w_neg))
+}
+auc1 <- weighted_auc(cc_data$high_bp, as.numeric(fitted(fit1)), cc_data$wt)
+auc2 <- weighted_auc(cc_data$high_bp, as.numeric(fitted(fit2)), cc_data$wt)
+knitr::kable(tibble(Model = c("Model 1", "Model 2"), AUC = round(c(auc1, auc2), 3)))
+```
+
+Model 2's AUC of `r round(auc2, 2)` is reasonable for a model built only from demographic and lifestyle variables. Its purpose is to describe associations, not to screen patients, so moderate discrimination is fine. The main gain from Model 2 is calibration, which the AUC does not measure.
+
+## Model 2 odds ratios for the other variables
+
+```{r or2}
+or2 <- or_table(fit2, "Survey-weighted (complete cases)") %>%
+  dplyr::filter(!grepl("Age|sex", term))
+
+or2 %>%
+  mutate(across(c(OR, lo, hi), ~ round(.x, 2))) %>%
+  transmute(Term = term, `Odds ratio` = OR, `95% CI` = paste(lo, "to", hi)) %>%
+  knitr::kable()
+```
+
+These are close to the Model 1 estimates, so the conclusions about race, BMI and income do not depend on how age is modelled.
+
+# 9. Sensitivity analyses
+
+## Multiple imputation for missing income
+
+Complete-case analysis drops about `r round(100 * (1 - nrow(des_cc$variables) / nrow(adults)))`% of the sample, mostly because income is missing. If the people who skip the income question differ systematically from those who answer it, the complete-case estimates could be biased. Multiple imputation fills in missing values `m` times using the relationships in the observed data, fits the model on each completed dataset, and pools the results with Rubin's rules so that the uncertainty from imputing is reflected in the standard errors.
+
+I impute the continuous `Poverty` ratio and `BMI` with predictive mean matching, then recreate the categories. The outcome and the survey weight go into the imputation model as predictors, which is the recommended practice.
+
+```{r mi}
+set.seed(2026)
+imp_data <- adults %>%
+  dplyr::select(ID, SurveyYr, high_bp, Age, sex, race, Poverty, BMI, educ, smoke,
+         active, diabetes, wt)
+
+meth <- make.method(imp_data)
+meth[c("ID", "SurveyYr", "high_bp", "wt")] <- ""
+pred <- make.predictorMatrix(imp_data)
+pred[, c("ID", "SurveyYr")] <- 0
+
+m <- 10
+imp <- mice(imp_data, m = m, method = meth, predictorMatrix = pred, printFlag = FALSE)
+
+# For each imputed dataset, put the imputed values back into the full NHANES data
+completed <- lapply(seq_len(m), function(i) {
+  ci <- complete(imp, i) %>%
+    mutate(income = cut(Poverty, c(-Inf, 1, 2, 4, Inf), right = FALSE,
+                        labels = c("<1", "1-<2", "2-<4", "4+")),
+           bmi_cat = factor(case_when(BMI < 25 ~ "<25", BMI < 30 ~ "25-29.9", TRUE ~ "30+"),
+                            levels = c("<25", "25-29.9", "30+"))) %>%
+    dplyr::select(ID, SurveyYr, income, bmi_cat, educ, smoke, diabetes)
+  d %>%
+    dplyr::select(-income, -bmi_cat, -educ, -smoke, -diabetes) %>%
+    left_join(ci, by = c("ID", "SurveyYr"))
+})
+
+des_mi <- svydesign(ids = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~wt, nest = TRUE,
+                    data = imputationList(completed))
+des_mi <- subset(des_mi, in_sample)
+
+fits_mi <- with(des_mi, svyglm(high_bp ~ age_spline(Age) * sex + race + bmi_cat + income +
+                                 educ + smoke + active + diabetes,
+                               family = quasibinomial()))
+pooled <- MIcombine(fits_mi)
+
+or_mi <- tibble(term = names(coef(pooled)),
+                OR = exp(coef(pooled)),
+                lo = exp(confint(pooled)[, 1]),
+                hi = exp(confint(pooled)[, 2]),
+                method = "Survey-weighted (multiple imputation)") %>%
+  dplyr::filter(term != "(Intercept)", !grepl("Age|sex", term))
+```
+
+## What happens if you ignore the survey design?
+
+For comparison, Model 2 is fitted as an ordinary logistic regression on the same complete cases, with no weights, strata or clusters.
+
+```{r unweighted}
+fit_uw <- glm(high_bp ~ age_spline(Age) * sex + race + bmi_cat + income + educ +
+                smoke + active + diabetes,
+              data = cc_data, family = binomial())
+or_uw <- tibble(term = names(coef(fit_uw)),
+                OR = exp(coef(fit_uw)),
+                lo = exp(confint.default(fit_uw)[, 1]),
+                hi = exp(confint.default(fit_uw)[, 2]),
+                method = "Unweighted (ignores design)") %>%
+  dplyr::filter(term != "(Intercept)", !grepl("Age|sex", term))
+
+# Ratio of design-based to naive standard errors for these terms
+se_ratio <- sqrt(diag(vcov(fit2)))[or2$term] / sqrt(diag(vcov(fit_uw)))[or2$term]
+```
+
+## Comparing the three approaches
+
+```{r forest, fig.height = 7.5}
+pretty_term <- c(
+  "raceBlack" = "Black (vs White)", "raceHispanic" = "Hispanic (vs White)",
+  "raceMexican" = "Mexican American (vs White)", "raceOther" = "Other race (vs White)",
+  "bmi_cat25-29.9" = "BMI 25-29.9 (vs <25)", "bmi_cat30+" = "BMI 30+ (vs <25)",
+  "income1-<2" = "Income ratio 1-2 (vs <1)", "income2-<4" = "Income ratio 2-4 (vs <1)",
+  "income4+" = "Income ratio 4+ (vs <1)",
+  "educ9 - 11th Grade" = "9-11th grade (vs 8th or less)",
+  "educHigh School" = "High school (vs 8th or less)",
+  "educSome College" = "Some college (vs 8th or less)",
+  "educCollege Grad" = "College graduate (vs 8th or less)",
+  "smokeFormer" = "Former smoker (vs never)", "smokeCurrent" = "Current smoker (vs never)",
+  "activeYes" = "Physically active", "diabetesYes" = "Diabetes")
+
+all_or <- bind_rows(or2, or_mi, or_uw) %>%
+  mutate(label = factor(pretty_term[term], levels = rev(pretty_term)),
+         method = factor(method, levels = names(col_other)))
+
+ggplot(all_or, aes(OR, label, colour = method)) +
+  geom_vline(xintercept = 1, colour = "#9a9893") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, linewidth = 0.7,
+                 position = position_dodge(width = 0.7)) +
+  geom_point(size = 2.2, position = position_dodge(width = 0.7)) +
+  scale_x_log10(breaks = c(0.5, 0.75, 1, 1.5, 2, 3)) +
+  scale_colour_manual(values = col_other, name = NULL) +
+  guides(colour = guide_legend(nrow = 3)) +
+  labs(title = "Adjusted odds ratios, Model 2",
+       subtitle = "95% CIs on a log scale (age and sex are shown in the age curve)",
+       x = "Odds ratio", y = NULL)
+```
+
+The complete-case and multiple-imputation estimates are almost identical, so the missing income data do not change the conclusions. The unweighted model gives similar point estimates, but for `r sum(se_ratio > 1)` of the `r length(se_ratio)` terms its standard errors are smaller than the design-based ones (by up to `r round(100 * (1 - 1 / max(se_ratio)))`%). Ignoring the clustering makes the results look more precise than they really are.
+
+# 10. Limitations
+
+- **No treatment information.** People whose blood pressure is controlled by medication are counted as not having high blood pressure. This probably weakens the association for diabetes and for older age groups. The full NHANES files include a questionnaire item on blood pressure medication, which would allow a proper hypertension definition.
+- **Cross-sectional data.** All measurements come from the same visit, so these are associations, not causal effects.
+- **Older data.** The cycles used are 2009-2012. Prevalence has probably changed since then, and the 2017 ACC/AHA guideline lowered the threshold to 130/80.
+- **Age is top-coded at 80** in NHANES, so the oldest point on the age curve combines everyone aged 80 and over.
+- **Few design degrees of freedom.** With `r degf(des_cc)` design degrees of freedom, the model cannot include many more terms (for example, more interactions) without making the Wald tests unreliable.
+
+# 11. Conclusion
+
+About `r round(100 * coef(prev_w))`% of US adults had high measured blood pressure in 2009-2012. Age is the dominant factor, and its effect is not the same for men and women: `r if (at_age(80, "Female") > at_age(80, "Male")) "women start at lower risk but overtake men in old age" else "the gap between men and women narrows with age"`. A model with three age groups failed the Archer-Lemeshow goodness-of-fit test, and allowing a flexible age-by-sex effect fixed this. After adjustment, Black race, obesity and lower income are associated with higher odds, while diabetes, smoking and physical activity are not clearly associated with measured blood pressure. The results hold up under multiple imputation of missing income. Ignoring the survey design would give the wrong prevalence (`r round(100 * prev_uw, 1)`% instead of `r round(100 * coef(prev_w), 1)`%) and overstate the precision of the estimates.
+
+# Session info
+
+```{r session}
+sessionInfo()
+```
